@@ -16,6 +16,7 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 #include <zmk/events/battery_state_changed.h>
 #include <zmk/events/usb_conn_state_changed.h>
 #include <zmk/event_manager.h>
+#include <zmk/split/bluetooth/central.h>
 #include <zmk/usb.h>
 
 #include "battery_status.h"
@@ -32,22 +33,34 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
 static sys_slist_t widgets = SYS_SLIST_STATIC_INIT(&widgets);
 
+/*
+ * Snapshot of every battery the display shows. Events only tell us "something
+ * changed"; the values themselves are re-read from the central's own state
+ * (zmk_split_get_peripheral_battery_level) each time. The widget listener
+ * macro keeps a single pending state, so back-to-back events (a half
+ * reconnecting while the other one notifies, a disconnect racing a read)
+ * would overwrite each other if the event payload were used directly - that
+ * is how entries ended up stale or attributed to the wrong half.
+ */
 struct battery_state {
-    uint8_t source;
-    uint8_t level;
+#if IS_ENABLED(CONFIG_ZMK_DONGLE_DISPLAY_DONGLE_BATTERY)
+    uint8_t central_level;
     bool usb_present;
+#endif
+    uint8_t levels[ZMK_SPLIT_BLE_PERIPHERAL_COUNT];
+    bool connected[ZMK_SPLIT_BLE_PERIPHERAL_COUNT];
 };
 
 struct battery_object {
     lv_obj_t *symbol;
     lv_obj_t *label;
 } battery_objects[ZMK_SPLIT_BLE_PERIPHERAL_COUNT + SOURCE_OFFSET];
-    
+
 static lv_color_t battery_image_buffer[ZMK_SPLIT_BLE_PERIPHERAL_COUNT + SOURCE_OFFSET][5 * 8];
 
 static void draw_battery(lv_obj_t *canvas, uint8_t level, bool usb_present) {
     lv_canvas_fill_bg(canvas, lv_color_black(), LV_OPA_COVER);
-    
+
     lv_draw_rect_dsc_t rect_fill_dsc;
     lv_draw_rect_dsc_init(&rect_fill_dsc);
 
@@ -73,25 +86,39 @@ static void draw_battery(lv_obj_t *canvas, uint8_t level, bool usb_present) {
     }
 }
 
-static void set_battery_symbol(lv_obj_t *widget, struct battery_state state) {
-    if (state.source >= ZMK_SPLIT_BLE_PERIPHERAL_COUNT + SOURCE_OFFSET) {
+static void set_battery_entry(uint8_t index, uint8_t level, bool usb_present, bool connected) {
+    if (index >= ZMK_SPLIT_BLE_PERIPHERAL_COUNT + SOURCE_OFFSET) {
         return;
     }
-    LOG_DBG("source: %d, level: %d, usb: %d", state.source, state.level, state.usb_present);
-    lv_obj_t *symbol = battery_objects[state.source].symbol;
-    lv_obj_t *label = battery_objects[state.source].label;
+    lv_obj_t *symbol = battery_objects[index].symbol;
+    lv_obj_t *label = battery_objects[index].label;
 
-    draw_battery(symbol, state.level, state.usb_present);
-    lv_label_set_text_fmt(label, "%4u%%", state.level);
-    
-    if (state.level > 0 || state.usb_present) {
+    if (connected) {
+        draw_battery(symbol, level, usb_present);
+        lv_label_set_text_fmt(label, "%4u%%", level);
         lv_obj_clear_flag(symbol, LV_OBJ_FLAG_HIDDEN);
         lv_obj_move_foreground(symbol);
-        lv_obj_clear_flag(label, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_move_foreground(label);
     } else {
+        /* A missing half stays on screen as "--" so it is obvious which
+         * reading belongs to which half, instead of silently vanishing. */
         lv_obj_add_flag(symbol, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(label, LV_OBJ_FLAG_HIDDEN);
+        lv_label_set_text(label, "   --");
+    }
+    lv_obj_clear_flag(label, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(label);
+}
+
+static void set_battery_symbol(lv_obj_t *widget, struct battery_state state) {
+#if IS_ENABLED(CONFIG_ZMK_DONGLE_DISPLAY_DONGLE_BATTERY)
+    set_battery_entry(0, state.central_level, state.usb_present, true);
+#endif
+    for (int i = 0; i < ZMK_SPLIT_BLE_PERIPHERAL_COUNT; i++) {
+        LOG_DBG("peripheral %d: connected %d, level %d", i, state.connected[i], state.levels[i]);
+        /* Level 0 means "no reading": either the initial read after (re)connect
+         * hasn't landed yet, or this is the zeroed level of a disconnect that
+         * raced the slot release. Show it as "--" rather than a bogus 0%. */
+        set_battery_entry(i + SOURCE_OFFSET, state.levels[i], false,
+                          state.connected[i] && state.levels[i] > 0);
     }
 }
 
@@ -100,31 +127,25 @@ void battery_status_update_cb(struct battery_state state) {
     SYS_SLIST_FOR_EACH_CONTAINER(&widgets, widget, node) { set_battery_symbol(widget->obj, state); }
 }
 
-static struct battery_state peripheral_battery_status_get_state(const zmk_event_t *eh) {
-    const struct zmk_peripheral_battery_state_changed *ev = as_zmk_peripheral_battery_state_changed(eh);
-    return (struct battery_state){
-        .source = ev->source + SOURCE_OFFSET,
-        .level = ev->state_of_charge,
-    };
-}
+static struct battery_state battery_status_get_state(const zmk_event_t *eh) {
+    struct battery_state state = {};
 
-static struct battery_state central_battery_status_get_state(const zmk_event_t *eh) {
-    const struct zmk_battery_state_changed *ev = as_zmk_battery_state_changed(eh);
-    return (struct battery_state) {
-        .source = 0,
-        .level = (ev != NULL) ? ev->state_of_charge : zmk_battery_state_of_charge(),
+#if IS_ENABLED(CONFIG_ZMK_DONGLE_DISPLAY_DONGLE_BATTERY)
+    state.central_level = zmk_battery_state_of_charge();
 #if IS_ENABLED(CONFIG_USB_DEVICE_STACK)
-        .usb_present = zmk_usb_is_powered(),
+    state.usb_present = zmk_usb_is_powered();
 #endif /* IS_ENABLED(CONFIG_USB_DEVICE_STACK) */
-    };
-}
+#endif /* IS_ENABLED(CONFIG_ZMK_DONGLE_DISPLAY_DONGLE_BATTERY) */
 
-static struct battery_state battery_status_get_state(const zmk_event_t *eh) { 
-    if (as_zmk_peripheral_battery_state_changed(eh) != NULL) {
-        return peripheral_battery_status_get_state(eh);
-    } else {
-        return central_battery_status_get_state(eh);
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING)
+    for (int i = 0; i < ZMK_SPLIT_BLE_PERIPHERAL_COUNT; i++) {
+        uint8_t level = 0;
+        state.connected[i] = (zmk_split_get_peripheral_battery_level(i, &level) == 0);
+        state.levels[i] = level;
     }
+#endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING) */
+
+    return state;
 }
 
 ZMK_DISPLAY_WIDGET_LISTENER(widget_dongle_battery_status, struct battery_state,
@@ -146,7 +167,7 @@ int zmk_widget_dongle_battery_status_init(struct zmk_widget_dongle_battery_statu
     widget->obj = lv_obj_create(parent);
 
     lv_obj_set_size(widget->obj, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
-    
+
     for (int i = 0; i < ZMK_SPLIT_BLE_PERIPHERAL_COUNT + SOURCE_OFFSET; i++) {
         lv_obj_t *image_canvas = lv_canvas_create(widget->obj);
         lv_obj_t *battery_label = lv_label_create(widget->obj);
@@ -158,7 +179,7 @@ int zmk_widget_dongle_battery_status_init(struct zmk_widget_dongle_battery_statu
 
         lv_obj_add_flag(image_canvas, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(battery_label, LV_OBJ_FLAG_HIDDEN);
-        
+
         battery_objects[i] = (struct battery_object){
             .symbol = image_canvas,
             .label = battery_label,
